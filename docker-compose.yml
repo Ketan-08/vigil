@@ -1,0 +1,85 @@
+# Local demo stack: shop-service + traffic + Prometheus + Loki (via Alloy) + Grafana (+ GoAlert) + Vigil.
+#
+#   cp .env.example .env            # add your LLM key and GitHub token
+#   scripts/demo.sh init-repo Ketan-08/vigil-demo-shop
+#   docker compose up -d --build    # add --profile goalert to also start GoAlert
+#   scripts/demo.sh break rating-no-reviews
+#
+# Grafana http://localhost:3000 (admin/admin) · Vigil http://localhost:8000 · GoAlert http://localhost:8081
+
+name: vigil-demo
+
+services:
+  shop-service:
+    build:
+      context: ${DEMO_REPO_DIR:-./demo/shop-service}
+      args:
+        SERVICE_VERSION: ${SHOP_VERSION:-1.4.2}
+    environment:
+      SERVICE_VERSION: ${SHOP_VERSION:-1.4.2}
+    labels:
+      com.vigil.service: shop-service   # Alloy turns this into the Loki label service="shop-service"
+    ports: ["8080:8080"]
+    restart: unless-stopped
+
+  loadgen:
+    build: ./demo/shop-service
+    command: ["python", "/loadgen.py", "--url", "http://shop-service:8080", "--rps", "8", "--duration", "864000"]
+    volumes: ["./demo/loadgen.py:/loadgen.py:ro"]
+    depends_on: [shop-service]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"]
+    volumes: ["./demo/stack/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+  loki:
+    image: grafana/loki:3.4.2
+    command: ["-config.file=/etc/loki/config.yaml"]
+    volumes: ["./demo/stack/loki/config.yaml:/etc/loki/config.yaml:ro"]
+    ports: ["3100:3100"]
+
+  alloy:
+    image: grafana/alloy:v1.7.1
+    command: ["run", "/etc/alloy/config.alloy", "--server.http.listen-addr=0.0.0.0:12345"]
+    volumes:
+      - ./demo/stack/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    depends_on: [loki]
+
+  grafana:
+    image: grafana/grafana:11.5.2
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      VIGIL_WEBHOOK_TOKEN: ${VIGIL_WEBHOOK_TOKEN:-change-me}
+    volumes:
+      - ./demo/stack/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./demo/stack/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus, loki]
+
+  goalert:
+    image: goalert/demo:v0.34.1     # admin / admin123
+    profiles: ["goalert"]
+    ports: ["8081:8081"]
+
+  vigil:
+    build: .
+    env_file: [.env]
+    environment:
+      VIGIL_GRAFANA_URL: http://grafana:3000
+      VIGIL_GRAFANA_USER: admin
+      VIGIL_GRAFANA_PASSWORD: admin
+      VIGIL_SERVICES_FILE: config/services.demo.yaml
+      VIGIL_DATA_DIR: /data
+    volumes:
+      - vigil-data:/data
+      - ./config:/app/config:ro
+    ports: ["8000:8000"]
+    depends_on: [grafana]
+
+volumes:
+  vigil-data:
